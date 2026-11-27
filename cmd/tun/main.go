@@ -278,8 +278,9 @@ func (c *client) forward(req tun.Request) tun.Response {
 
 	r, err := http.NewRequest(req.Method, c.local+req.Path, bytes.NewReader(req.Body))
 	if err != nil {
+		log.Printf("invalid local request: %v", err)
 		resp.Status = http.StatusInternalServerError
-		resp.Body = []byte(err.Error())
+		resp.Body = []byte("internal server error")
 		return resp
 	}
 	for k, vs := range req.Headers {
@@ -295,7 +296,7 @@ func (c *client) forward(req tun.Request) tun.Response {
 	if err != nil {
 		log.Printf("local request error: %v", err)
 		resp.Status = http.StatusBadGateway
-		resp.Body = []byte(err.Error())
+		resp.Body = []byte("local request failed")
 		return resp
 	}
 	defer res.Body.Close()
@@ -307,7 +308,7 @@ func (c *client) forward(req tun.Request) tun.Response {
 	resp.Body, err = tun.ReadBody(io.LimitReader(res.Body, tun.MaxBody+1), res.ContentLength, tun.MaxBody+1)
 	if err != nil {
 		log.Printf("read body error: %v", err)
-		return tun.Response{ID: req.ID, Status: http.StatusBadGateway, Body: []byte(err.Error())}
+		return tun.Response{ID: req.ID, Status: http.StatusBadGateway, Body: []byte("failed to read local response")}
 	}
 	if len(resp.Body) > tun.MaxBody {
 		log.Printf("response body too large: %s %s", req.Method, req.Path)

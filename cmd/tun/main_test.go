@@ -362,3 +362,65 @@ func TestParseHeaders(t *testing.T) {
 		is.HasErr(err)
 	}
 }
+
+// TestForwardErrorBodies checks that forward returns fixed error bodies
+// instead of Go error text, so callers do not learn TUN_LOCAL or local
+// network details.
+func TestForwardErrorBodies(t *testing.T) {
+	rules, err := parseRules([]string{"GET", "/health"})
+	is.New(t).NoErr(err)
+
+	t.Run("local service down", func(t *testing.T) {
+		is := is.New(t)
+		local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		u, err := url.Parse(local.URL)
+		is.NoErr(err)
+		local.Close()
+
+		c := &client{local: local.URL, rules: rules, http: newHTTPClient()}
+		resp := c.forward(tun.Request{ID: "1", Method: "GET", Path: "/health"})
+
+		body := string(resp.Body)
+		is.Eq(resp.Status, http.StatusBadGateway)
+		is.Eq(body, "local request failed")
+		is.True(!strings.Contains(body, u.Host))
+		is.True(!strings.Contains(body, u.Port()))
+	})
+
+	t.Run("invalid local request", func(t *testing.T) {
+		is := is.New(t)
+		c := &client{local: "http://127.0.0.1:9999\x7f", rules: rules, http: newHTTPClient()}
+		resp := c.forward(tun.Request{ID: "1", Method: "GET", Path: "/health"})
+
+		body := string(resp.Body)
+		is.Eq(resp.Status, http.StatusInternalServerError)
+		is.Eq(body, "internal server error")
+		is.True(!strings.Contains(body, "127.0.0.1"))
+	})
+
+	t.Run("truncated local response", func(t *testing.T) {
+		is := is.New(t)
+		local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("short"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+		}))
+		t.Cleanup(local.Close)
+
+		c := &client{local: local.URL, rules: rules, http: newHTTPClient()}
+		resp := c.forward(tun.Request{ID: "1", Method: "GET", Path: "/health"})
+
+		body := string(resp.Body)
+		is.Eq(resp.Status, http.StatusBadGateway)
+		is.Eq(body, "failed to read local response")
+		is.True(!strings.Contains(body, "EOF"))
+	})
+}
