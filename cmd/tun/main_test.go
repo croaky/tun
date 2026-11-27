@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"log"
@@ -423,4 +424,236 @@ func TestForwardErrorBodies(t *testing.T) {
 		is.Eq(body, "failed to read local response")
 		is.True(!strings.Contains(body, "EOF"))
 	})
+}
+
+// TestConnectWriteDeadline checks that connect fails within writeWait
+// when the tunnel peer sends requests and never reads responses.
+func TestConnectWriteDeadline(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	writeWait = 200 * time.Millisecond
+
+	bigBody := bytes.Repeat([]byte("x"), tun.MaxBody)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bigBody)
+	}))
+	t.Cleanup(local.Close)
+
+	stopPeer := make(chan struct{})
+	t.Cleanup(func() { close(stopPeer) })
+
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := range 16 {
+			msg, err := json.Marshal(tun.Request{
+				ID:     strconv.Itoa(i),
+				Method: "GET",
+				Path:   "/big",
+			}, tun.WireOptions)
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+		<-stopPeer // never read responses
+	}))
+	t.Cleanup(srv.Close)
+
+	rules, err := parseRules([]string{"GET", "/big"})
+	is.NoErr(err)
+
+	done := make(chan error, 1)
+	go func() {
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		done <- connect(wsURL, local.URL, "secret", rules, nil, make(chan os.Signal))
+	}()
+
+	select {
+	case err := <-done:
+		is.HasErr(err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("connect did not fail within writeWait")
+	}
+}
+
+// TestConnectInterruptWithStalledPeer checks that an interrupt ends
+// connect promptly even when a stalled peer blocks data writes.
+func TestConnectInterruptWithStalledPeer(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	writeWait = 200 * time.Millisecond
+
+	bigBody := bytes.Repeat([]byte("x"), tun.MaxBody)
+	served := make(chan struct{}, 1)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case served <- struct{}{}:
+		default:
+		}
+		_, _ = w.Write(bigBody)
+	}))
+	t.Cleanup(local.Close)
+
+	stopPeer := make(chan struct{})
+	t.Cleanup(func() { close(stopPeer) })
+
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := range 16 {
+			msg, err := json.Marshal(tun.Request{
+				ID:     strconv.Itoa(i),
+				Method: "GET",
+				Path:   "/big",
+			}, tun.WireOptions)
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+		<-stopPeer
+	}))
+	t.Cleanup(srv.Close)
+
+	rules, err := parseRules([]string{"GET", "/big"})
+	is.NoErr(err)
+
+	interrupt := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		done <- connect(wsURL, local.URL, "secret", rules, nil, interrupt)
+	}()
+
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("local service got no request")
+	}
+
+	interrupt <- os.Interrupt
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connect did not exit after interrupt")
+	}
+}
+
+// TestConnectMaxInFlight checks that the client caps concurrent
+// requests to the local service and rejects excess frames with 503.
+func TestConnectMaxInFlight(t *testing.T) {
+	is := is.New(t)
+	defer func(n int) { maxInFlight = n }(maxInFlight)
+	maxInFlight = 2
+
+	var active, peak atomic.Int32
+	release := make(chan struct{})
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := active.Add(1)
+		defer active.Add(-1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(local.Close)
+
+	const total = 5
+	resps := make(chan tun.Response, total)
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for i := range total {
+			msg, err := json.Marshal(tun.Request{
+				ID:     strconv.Itoa(i),
+				Method: "GET",
+				Path:   "/slow",
+			}, tun.WireOptions)
+			if err != nil {
+				return
+			}
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+		for range total {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var resp tun.Response
+			if err := json.Unmarshal(msg, &resp, tun.WireOptions); err != nil {
+				return
+			}
+			resps <- resp
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	rules, err := parseRules([]string{"GET", "/slow"})
+	is.NoErr(err)
+
+	interrupt := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+		done <- connect(wsURL, local.URL, "secret", rules, nil, interrupt)
+	}()
+
+	var okCount, busyCount int
+	for range total - maxInFlight {
+		select {
+		case resp := <-resps:
+			is.Eq(resp.Status, http.StatusServiceUnavailable)
+			is.Eq(string(resp.Body), "too many requests")
+			busyCount++
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for 503 responses")
+		}
+	}
+
+	close(release)
+
+	for range maxInFlight {
+		select {
+		case resp := <-resps:
+			is.Eq(resp.Status, http.StatusOK)
+			okCount++
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for 200 responses")
+		}
+	}
+
+	is.Eq(busyCount, total-maxInFlight)
+	is.Eq(okCount, maxInFlight)
+	is.True(peak.Load() <= int32(maxInFlight))
+
+	interrupt <- os.Interrupt
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connect did not exit after interrupt")
+	}
 }

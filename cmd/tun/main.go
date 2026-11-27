@@ -30,13 +30,14 @@ type rule struct {
 }
 
 type client struct {
-	conn    *websocket.Conn
-	mu      sync.Mutex
-	local   string
-	rules   []rule
-	headers map[string]bool // canonical names that forward copies
-	user    string
-	http    *http.Client
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	local     string
+	rules     []rule
+	headers   map[string]bool // canonical names that forward copies
+	user      string
+	http      *http.Client
+	writeWait time.Duration
 }
 
 func (c *client) logf(format string, args ...any) {
@@ -86,10 +87,14 @@ var delays = []time.Duration{
 	30 * time.Second,
 }
 
-const (
-	requestTimeout = 30 * time.Second
-	writeWait      = 5 * time.Second
-)
+const requestTimeout = 30 * time.Second
+
+// writeWait is how long a write to the tunnel can take. Tests change it.
+var writeWait = 5 * time.Second
+
+// maxInFlight is the most requests the client forwards at once. Tests
+// change it.
+var maxInFlight = 16
 
 // run connects to the tunnel server and forwards requests to the local service.
 // It reconnects with backoff on connection errors.
@@ -136,12 +141,13 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 	defer conn.Close()
 
 	c := &client{
-		conn:    conn,
-		local:   local,
-		rules:   rules,
-		headers: headers,
-		user:    user,
-		http:    newHTTPClient(),
+		conn:      conn,
+		local:     local,
+		rules:     rules,
+		headers:   headers,
+		user:      user,
+		http:      newHTTPClient(),
+		writeWait: writeWait,
 	}
 
 	c.logf("tun %s connected to %s, forwarding to %s", tun.Revision(), server, local)
@@ -161,11 +167,11 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 		for {
 			select {
 			case <-t.C:
-				c.mu.Lock()
-				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
-				c.mu.Unlock()
+				// WriteControl is safe with other writes, so it takes no lock.
+				err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(c.writeWait))
 				if err != nil {
 					log.Printf("ping error: %v", err)
+					_ = conn.Close()
 					return
 				}
 			case <-done:
@@ -174,6 +180,7 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 		}
 	}()
 
+	sem := make(chan struct{}, maxInFlight)
 	go func() {
 		defer close(done)
 		for {
@@ -189,7 +196,20 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 				continue
 			}
 
-			go c.handleRequest(req)
+			select {
+			case sem <- struct{}{}:
+				go func() {
+					defer func() { <-sem }()
+					c.handleRequest(req)
+				}()
+			default:
+				log.Printf("too many requests in flight: %s %s", req.Method, req.Path)
+				c.send(tun.Response{
+					ID:     req.ID,
+					Status: http.StatusServiceUnavailable,
+					Body:   []byte("too many requests"),
+				})
+			}
 		}
 	}()
 
@@ -197,10 +217,11 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 	case <-done:
 		return fmt.Errorf("connection closed")
 	case <-interrupt:
-		c.mu.Lock()
-		_ = conn.WriteMessage(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-		c.mu.Unlock()
+		// WriteControl is safe with other writes, so a stalled data write
+		// does not block the close frame or the deferred conn.Close().
+		_ = conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(c.writeWait))
 		return nil
 	}
 }
@@ -328,11 +349,17 @@ func (c *client) send(resp tun.Response) {
 		log.Printf("response too large: %d bytes", len(msg))
 		msg, _ = json.Marshal(tun.Response{ID: resp.ID, Status: http.StatusBadGateway, Body: []byte("response too large")}, tun.WireOptions)
 	}
+	wait := c.writeWait
+	if wait == 0 {
+		wait = writeWait
+	}
 	c.mu.Lock()
+	_ = c.conn.SetWriteDeadline(time.Now().Add(wait))
 	err = c.conn.WriteMessage(websocket.TextMessage, msg)
 	c.mu.Unlock()
 	if err != nil {
 		log.Printf("write error: %v", err)
+		_ = c.conn.Close()
 	}
 }
 
