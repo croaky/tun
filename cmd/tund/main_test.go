@@ -616,3 +616,63 @@ func TestHandleRequestTimeoutWhileQueued(t *testing.T) {
 	_, _, err := peer.ReadMessage()
 	is.HasErr(err)
 }
+
+// TestHandleRequestSlowReader checks that a caller that stops reading a
+// large response releases the handler and in-flight slot within
+// responseWriteWait.
+func TestHandleRequestSlowReader(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { responseWriteWait = d }(responseWriteWait)
+	responseWriteWait = 200 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	bigBody := bytes.Repeat([]byte("x"), tun.MaxBody)
+	go func() {
+		_, msg, err := peer.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req tun.Request
+		if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+			return
+		}
+		out, _ := json.Marshal(tun.Response{
+			ID:     req.ID,
+			Status: http.StatusOK,
+			Body:   bigBody,
+		}, tun.WireOptions)
+		_ = peer.WriteMessage(websocket.TextMessage, out)
+	}()
+
+	handlerDone := make(chan struct{})
+	pub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		s.handleRequest(w, r)
+	}))
+	pub.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			_ = c.(*net.TCPConn).SetWriteBuffer(4096)
+		}
+	}
+	pub.Start()
+	t.Cleanup(pub.Close)
+
+	raw, err := net.Dial("tcp", strings.TrimPrefix(pub.URL, "http://"))
+	is.NoErr(err)
+	t.Cleanup(func() { _ = raw.Close() })
+	_ = raw.(*net.TCPConn).SetReadBuffer(4096)
+
+	_, err = raw.Write([]byte("GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	is.NoErr(err)
+
+	// Never read from raw; handler must exit within responseWriteWait.
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow reader pinned handleRequest past responseWriteWait")
+	}
+	is.Eq(len(s.sem), 0)
+}

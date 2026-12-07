@@ -31,6 +31,10 @@ var upgrader = websocket.Upgrader{
 // write and response combined. Tests change it.
 var responseTimeout = 30 * time.Second
 
+// responseWriteWait is how long tund waits for a public caller to read
+// a response body. Tests change it.
+var responseWriteWait = 10 * time.Second
+
 // maxInFlight is the most public requests tund buffers and forwards at
 // once. Requests beyond this cap get 503 before tund reads their body.
 // Tests change it.
@@ -144,12 +148,14 @@ func main() {
 	mux.HandleFunc("/", s.handleRequest)
 
 	// The timeouts stop a slow client from holding a request open.
-	// gorilla/websocket clears them on /tunnel when it upgrades.
+	// WriteTimeout leaves room for responseTimeout plus responseWriteWait.
+	// gorilla/websocket clears these deadlines on /tunnel when it upgrades.
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       responseTimeout,
+		WriteTimeout:      responseTimeout + responseWriteWait,
 	}
 	log.Printf("tund %s listening on %s", rev, addr)
 	log.Fatal(srv.ListenAndServe())
@@ -374,6 +380,7 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// Wait for response with timeout
 	select {
 	case resp := <-respChan:
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteWait))
 		for k, vals := range resp.Headers {
 			for _, v := range vals {
 				w.Header().Add(k, v)
