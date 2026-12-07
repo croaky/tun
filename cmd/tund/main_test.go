@@ -166,7 +166,11 @@ func dialPeer(t *testing.T, url string) *websocket.Conn {
 }
 
 func newServer() *server {
-	return &server{token: sha256.Sum256([]byte(testToken)), pending: make(map[string]chan tun.Response)}
+	return &server{
+		token:   sha256.Sum256([]byte(testToken)),
+		pending: make(map[string]chan tun.Response),
+		sem:     make(chan struct{}, maxInFlight),
+	}
 }
 
 // waitConn waits until the active tunnel is not old.
@@ -241,8 +245,7 @@ func TestHandleRequestStalledPeer(t *testing.T) {
 
 	// Wait until the big request holds the write lock. Its write then
 	// blocks, because the peer does not read.
-	for deadline := time.Now().Add(5 * time.Second); old.mu.TryLock(); time.Sleep(10 * time.Millisecond) {
-		old.mu.Unlock()
+	for deadline := time.Now().Add(5 * time.Second); len(old.writeLock) == 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("big request did not start its write")
 		}
@@ -458,4 +461,158 @@ func TestHandleTunnelReadLimit(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the server kept the tunnel open")
+}
+
+type failReader struct{ t *testing.T }
+
+func (f failReader) Read([]byte) (int, error) {
+	f.t.Error("body was read for a rejected request")
+	return 0, io.EOF
+}
+
+// TestHandleRequestMaxInFlight checks that tund caps in-flight public
+// requests and returns 503 before reading the body of excess requests.
+func TestHandleRequestMaxInFlight(t *testing.T) {
+	is := is.New(t)
+	defer func(n int) { maxInFlight = n }(maxInFlight)
+	maxInFlight = 2
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	reqs := make(chan tun.Request, maxInFlight)
+	go func() {
+		for range maxInFlight {
+			_, msg, err := peer.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req tun.Request
+			if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+				return
+			}
+			reqs <- req
+		}
+	}()
+
+	results := make(chan int, maxInFlight)
+	for range maxInFlight {
+		go func() {
+			results <- post(s, []byte("{}")).Code
+		}()
+	}
+
+	got := make([]tun.Request, 0, maxInFlight)
+	for range maxInFlight {
+		select {
+		case req := <-reqs:
+			got = append(got, req)
+		case <-time.After(2 * time.Second):
+			t.Fatal("peer did not receive in-flight requests")
+		}
+	}
+
+	// Excess request gets 503 without reading its body.
+	excess := httptest.NewRequest(http.MethodPost, "/slack/events", failReader{t})
+	excess.ContentLength = tun.MaxBody
+	rw := httptest.NewRecorder()
+	s.handleRequest(rw, excess)
+	is.Eq(rw.Code, http.StatusServiceUnavailable)
+	is.True(strings.Contains(rw.Body.String(), "too many requests"))
+
+	// Answer the in-flight requests and check slots are freed.
+	for _, req := range got {
+		out, _ := json.Marshal(tun.Response{ID: req.ID, Status: http.StatusOK, Body: []byte("ok")}, tun.WireOptions)
+		is.NoErr(peer.WriteMessage(websocket.TextMessage, out))
+	}
+	for range maxInFlight {
+		select {
+		case code := <-results:
+			is.Eq(code, http.StatusOK)
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-flight request did not finish")
+		}
+	}
+}
+
+// TestHandleRequestCanceledWhileQueued checks that a caller that
+// disconnects while waiting for the tunnel write lock does not write
+// to the tunnel and does not drop the tunnel.
+func TestHandleRequestCanceledWhileQueued(t *testing.T) {
+	is := is.New(t)
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	tn := waitConn(t, s, nil, time.Second)
+
+	// Hold the write lock to force handleRequest to queue.
+	tn.writeLock <- struct{}{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodPost, "/slack/events", strings.NewReader("{}")).WithContext(ctx)
+	rw := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleRequest(rw, r)
+	}()
+
+	// Wait until handleRequest registers in pending and blocks on writeLock.
+	for deadline := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
+		s.mu.RLock()
+		n := len(s.pending)
+		s.mu.RUnlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("request did not queue")
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled request did not return")
+	}
+
+	// Release writeLock and confirm no frame was written and tunnel stays up.
+	<-tn.writeLock
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	is.Eq(len(s.pending), 0)
+	s.mu.RUnlock()
+
+	_ = peer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_, _, err := peer.ReadMessage()
+	is.HasErr(err)
+}
+
+// TestHandleRequestTimeoutWhileQueued checks that waiting for the
+// tunnel write lock counts toward responseTimeout and returns 504
+// without dropping the tunnel.
+func TestHandleRequestTimeoutWhileQueued(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
+	responseTimeout = 150 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	tn := waitConn(t, s, nil, time.Second)
+
+	tn.writeLock <- struct{}{}
+	rw := post(s, []byte("{}"))
+	<-tn.writeLock
+
+	is.Eq(rw.Code, http.StatusGatewayTimeout)
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	is.Eq(len(s.pending), 0)
+	s.mu.RUnlock()
+
+	_ = peer.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	_, _, err := peer.ReadMessage()
+	is.HasErr(err)
 }

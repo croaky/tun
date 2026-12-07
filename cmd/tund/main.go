@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -26,7 +27,14 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
-const responseTimeout = 30 * time.Second
+// responseTimeout is how long a public request can wait for the tunnel
+// write and response combined. Tests change it.
+var responseTimeout = 30 * time.Second
+
+// maxInFlight is the most public requests tund buffers and forwards at
+// once. Requests beyond this cap get 503 before tund reads their body.
+// Tests change it.
+var maxInFlight = 16
 
 // preallocBody is the largest Content-Length for which tund allocates
 // the whole body buffer before the body arrives. The caller sets
@@ -43,19 +51,40 @@ const minToken = 32
 // writeWait is how long a write to the tunnel can take. Tests change it.
 var writeWait = 5 * time.Second
 
-// tunnel is one tunnel connection. Its mutex puts writes in sequence.
-// It is not server.mu, so a slow write does not stop other requests.
+// tunnel is one tunnel connection. Its writeLock channel puts writes in
+// sequence while letting waiting callers stop on context cancel or
+// deadline. It is not server.mu, so a slow write does not stop other
+// requests.
 type tunnel struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
+	conn      *websocket.Conn
+	writeLock chan struct{}
 }
 
-// write sends msg to the tunnel peer. It fails when the peer does not
-// take msg within writeWait.
-func (t *tunnel) write(msg []byte) error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
+func newTunnel(conn *websocket.Conn) *tunnel {
+	return &tunnel{
+		conn:      conn,
+		writeLock: make(chan struct{}, 1),
+	}
+}
+
+// write sends msg to the tunnel peer. It stops waiting for the write
+// lock when ctx ends, and fails when the peer does not take msg within
+// writeWait or the ctx deadline.
+func (t *tunnel) write(ctx context.Context, msg []byte) error {
+	select {
+	case t.writeLock <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-t.writeLock }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(writeWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = t.conn.SetWriteDeadline(deadline)
 	return t.conn.WriteMessage(websocket.TextMessage, msg)
 }
 
@@ -79,6 +108,7 @@ type server struct {
 	conn    *tunnel
 	user    string
 	pending map[string]chan tun.Response
+	sem     chan struct{}
 }
 
 func main() {
@@ -99,6 +129,7 @@ func main() {
 	s := &server{
 		token:   sha256.Sum256([]byte(token)),
 		pending: make(map[string]chan tun.Response),
+		sem:     make(chan struct{}, maxInFlight),
 	}
 
 	// /health shows the revision, so the operator can see which build
@@ -162,7 +193,7 @@ func (s *server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	user := r.Header.Get("X-Tunnel-User")
 
 	// Close existing connection if any (single tunnel at a time)
-	tn := &tunnel{conn: conn}
+	tn := newTunnel(conn)
 	s.mu.Lock()
 	oldConn := s.conn
 	if oldConn != nil {
@@ -263,6 +294,18 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "too many requests", http.StatusServiceUnavailable)
+		return
+	}
+
+	ctx, cancel := context.WithDeadline(r.Context(), start.Add(responseTimeout))
+	defer cancel()
+
 	// Read request body, up to tun.MaxBody. A Content-Length above the
 	// limit gets the 413 before tund reads the body.
 	r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
@@ -309,10 +352,19 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	s.pending[reqID] = respChan
 	s.mu.Unlock()
 
-	if err := conn.write(msg); err != nil {
+	if err := conn.write(ctx, msg); err != nil {
 		s.mu.Lock()
 		delete(s.pending, reqID)
 		s.mu.Unlock()
+		if errors.Is(err, context.Canceled) {
+			log.Printf("canceled %s %s %.2fms", r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("%d %s %s %.2fms", http.StatusGatewayTimeout, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+			http.Error(w, "tunnel timeout", http.StatusGatewayTimeout)
+			return
+		}
 		s.drop(conn)
 		log.Printf("%d %s %s %.2fms", http.StatusBadGateway, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
 		http.Error(w, "tunnel write error", http.StatusBadGateway)
@@ -330,12 +382,16 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.Status)
 		_, _ = w.Write(resp.Body)
 		log.Printf("%d %s %s %.2fms", resp.Status, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
-	case <-time.After(responseTimeout):
+	case <-ctx.Done():
 		s.mu.Lock()
 		delete(s.pending, reqID)
 		s.mu.Unlock()
-		log.Printf("%d %s %s %.2fms", http.StatusGatewayTimeout, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
-		http.Error(w, "tunnel timeout", http.StatusGatewayTimeout)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			log.Printf("%d %s %s %.2fms", http.StatusGatewayTimeout, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+			http.Error(w, "tunnel timeout", http.StatusGatewayTimeout)
+			return
+		}
+		log.Printf("canceled %s %s %.2fms", r.Method, r.URL.RequestURI(), ms(time.Since(start)))
 	}
 }
 
