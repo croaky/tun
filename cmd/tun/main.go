@@ -90,8 +90,20 @@ var delays = []time.Duration{
 
 const requestTimeout = 30 * time.Second
 
-// writeWait is how long a write to the tunnel can take. Tests change it.
+// writeWait is how long a single chunk write to the tunnel can stall.
+// Tests change it.
 var writeWait = 5 * time.Second
+
+// writeChunk is the size of each write that renews the write deadline.
+const writeChunk = 4 << 10
+
+// pongWait is how long the tunnel can stay silent before the read
+// deadline expires. Tests change it.
+var pongWait = tun.PongWait
+
+// stableConn is how long a tunnel must stay connected before the next
+// disconnect resets reconnect backoff. Tests change it.
+var stableConn = 30 * time.Second
 
 // maxInFlight is the most requests the client forwards at once. Tests
 // change it.
@@ -105,11 +117,16 @@ func run(server, local, token string, rules []rule, headers map[string]bool) {
 
 	attempt := 0
 	for {
-		err := connect(server, local, token, rules, headers, interrupt)
+		var connectedAt time.Time
+		err := connectSession(server, local, token, rules, headers, interrupt, func() {
+			connectedAt = time.Now()
+		})
 		if err == nil {
 			return // graceful shutdown
 		}
 		log.Printf("connection error: %v", err)
+
+		attempt = backoffAttempt(attempt, connectedAt, time.Now())
 
 		delay := delays[min(attempt, len(delays)-1)]
 		delay = time.Duration(float64(delay) * (0.75 + rand.Float64()*0.5)) // ±25%
@@ -125,7 +142,18 @@ func run(server, local, token string, rules []rule, headers map[string]bool) {
 	}
 }
 
+func backoffAttempt(attempt int, connectedAt, now time.Time) int {
+	if !connectedAt.IsZero() && now.Sub(connectedAt) >= stableConn {
+		return 0
+	}
+	return attempt
+}
+
 func connect(server, local, token string, rules []rule, headers map[string]bool, interrupt chan os.Signal) error {
+	return connectSession(server, local, token, rules, headers, interrupt, nil)
+}
+
+func connectSession(server, local, token string, rules []rule, headers map[string]bool, interrupt chan os.Signal, onConnected func()) error {
 	if err := checkServer(server); err != nil {
 		return err
 	}
@@ -155,13 +183,17 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 		writeWait: writeWait,
 	}
 
+	if onConnected != nil {
+		onConnected()
+	}
+
 	c.logf("tun %s connected to %s, forwarding to %s", tun.Revision(), server, local)
 
 	conn.SetReadLimit(tun.MaxMessage)
 
-	conn.SetReadDeadline(time.Now().Add(tun.PongWait))
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(tun.PongWait))
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
 
@@ -185,6 +217,18 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 		}
 	}()
 
+	rejects := make(chan tun.Response, max(maxInFlight*2, 16))
+	go func() {
+		for {
+			select {
+			case resp := <-rejects:
+				c.send(resp)
+			case <-done:
+				return
+			}
+		}
+	}()
+
 	sem := make(chan struct{}, maxInFlight)
 	go func() {
 		defer close(done)
@@ -194,6 +238,7 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 				log.Printf("read error: %v", err)
 				return
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 
 			var req tun.Request
 			if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
@@ -209,11 +254,14 @@ func connect(server, local, token string, rules []rule, headers map[string]bool,
 				}()
 			default:
 				log.Printf("too many requests in flight: %s %s", req.Method, req.Path)
-				c.send(tun.Response{
+				select {
+				case rejects <- tun.Response{
 					ID:     req.ID,
 					Status: http.StatusServiceUnavailable,
 					Body:   []byte("too many requests"),
-				})
+				}:
+				default:
+				}
 			}
 		}
 	}()
@@ -359,13 +407,33 @@ func (c *client) send(resp tun.Response) {
 		wait = writeWait
 	}
 	c.mu.Lock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(wait))
-	err = c.conn.WriteMessage(websocket.TextMessage, msg)
+	err = writeMessage(c.conn, msg, wait)
 	c.mu.Unlock()
 	if err != nil {
 		log.Printf("write error: %v", err)
 		_ = c.conn.Close()
 	}
+}
+
+// writeMessage sends msg as one WebSocket text message and renews the
+// write deadline before each chunk, so a slow but progressing uplink
+// stays connected while a stalled peer still fails within wait.
+func writeMessage(conn *websocket.Conn, msg []byte, wait time.Duration) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(wait))
+	w, err := conn.NextWriter(websocket.TextMessage)
+	if err != nil {
+		return err
+	}
+	for len(msg) > 0 {
+		n := min(len(msg), writeChunk)
+		_ = conn.SetWriteDeadline(time.Now().Add(wait))
+		if _, err := w.Write(msg[:n]); err != nil {
+			return err
+		}
+		msg = msg[n:]
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(wait))
+	return w.Close()
 }
 
 // checkServer validates TUN_SERVER before tun dials it. It allows

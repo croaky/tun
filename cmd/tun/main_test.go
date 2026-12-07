@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -702,4 +704,210 @@ func TestConnectRejectsRemoteWS(t *testing.T) {
 	err := connect("ws://example.com/tunnel", "http://127.0.0.1:1", "secret", nil, nil, make(chan os.Signal))
 	is.HasErr(err)
 	is.True(strings.Contains(err.Error(), "wss://"))
+}
+
+type slowConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (s *slowConn) Write(p []byte) (int, error) {
+	time.Sleep(s.delay)
+	return s.Conn.Write(p)
+}
+
+// TestSendSlowProgressingUplink checks that send renews the write
+// deadline as chunks make progress, so a slow uplink delivers a 1 MiB
+// response without closing the tunnel.
+func TestSendSlowProgressingUplink(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	writeWait = 150 * time.Millisecond
+
+	got := make(chan tun.Response, 1)
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetReadLimit(tun.MaxMessage)
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var resp tun.Response
+		if err := json.Unmarshal(msg, &resp, tun.WireOptions); err != nil {
+			return
+		}
+		got <- resp
+	}))
+	t.Cleanup(srv.Close)
+
+	d := websocket.Dialer{
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			// Pace each 4 KiB frame so 1.4 MB takes > writeWait while
+			// each individual write finishes well within writeWait.
+			return &slowConn{Conn: c, delay: 2 * time.Millisecond}, nil
+		},
+	}
+	conn, _, err := d.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	is.NoErr(err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	c := &client{conn: conn, writeWait: writeWait}
+	body := bytes.Repeat([]byte("a"), tun.MaxBody)
+	start := time.Now()
+	c.send(tun.Response{ID: "1", Status: http.StatusOK, Body: body})
+
+	select {
+	case resp := <-got:
+		is.Eq(resp.ID, "1")
+		is.Eq(len(resp.Body), len(body))
+		is.True(time.Since(start) > writeWait)
+	case <-time.After(5 * time.Second):
+		t.Fatal("slow progressing upload did not complete")
+	}
+}
+
+// TestConnectReadLoopNotBlockedBySlowSends checks that the read loop
+// keeps answering pings even when all maxInFlight slots are occupied
+// and extra requests trigger 503 rejections.
+func TestConnectReadLoopNotBlockedBySlowSends(t *testing.T) {
+	is := is.New(t)
+	defer func(n int) { maxInFlight = n }(maxInFlight)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	maxInFlight = 2
+	writeWait = 2 * time.Second
+
+	bigBody := bytes.Repeat([]byte("x"), tun.MaxBody)
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bigBody)
+	}))
+	t.Cleanup(local.Close)
+
+	ponged := make(chan struct{}, 1)
+	stopPeer := make(chan struct{})
+	t.Cleanup(func() { close(stopPeer) })
+
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		conn.SetPongHandler(func(string) error {
+			select {
+			case ponged <- struct{}{}:
+			default:
+			}
+			return nil
+		})
+		// Drain frames so control frames (Pong) are processed promptly.
+		go func() {
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		// Fill maxInFlight and send extra requests to trigger 503 rejections.
+		for i := range maxInFlight + 2 {
+			msg, _ := json.Marshal(tun.Request{ID: strconv.Itoa(i), Method: "GET", Path: "/big"}, tun.WireOptions)
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+		_ = conn.WriteControl(websocket.PingMessage, []byte("hi"), time.Now().Add(time.Second))
+		<-stopPeer
+	}))
+	t.Cleanup(srv.Close)
+
+	rules, err := parseRules([]string{"GET", "/big"})
+	is.NoErr(err)
+
+	interrupt := make(chan os.Signal, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- connect("ws"+strings.TrimPrefix(srv.URL, "http"), local.URL, "secret", rules, nil, interrupt)
+	}()
+
+	select {
+	case <-ponged:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not answer ping while sends were queued")
+	}
+
+	interrupt <- os.Interrupt
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connect did not exit after interrupt")
+	}
+}
+
+// TestConnectReadDeadlineExtendsOnData checks that incoming data frames
+// extend the client read deadline past pongWait, and a silent peer
+// still times out.
+func TestConnectReadDeadlineExtendsOnData(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { pongWait = d }(pongWait)
+	pongWait = 200 * time.Millisecond
+
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(local.Close)
+
+	var upgrader websocket.Upgrader
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		go func() {
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+		// Send data frames every 75ms for 375ms (> pongWait), then go silent.
+		for i := range 5 {
+			msg, _ := json.Marshal(tun.Request{ID: strconv.Itoa(i), Method: "GET", Path: "/ok"}, tun.WireOptions)
+			if err := conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+			time.Sleep(75 * time.Millisecond)
+		}
+		time.Sleep(time.Second)
+	}))
+	t.Cleanup(srv.Close)
+
+	rules, err := parseRules([]string{"GET", "/ok"})
+	is.NoErr(err)
+
+	start := time.Now()
+	err = connect("ws"+strings.TrimPrefix(srv.URL, "http"), local.URL, "secret", rules, nil, make(chan os.Signal))
+	elapsed := time.Since(start)
+	is.HasErr(err)
+	is.True(elapsed >= 350*time.Millisecond)
+	is.True(elapsed < 1500*time.Millisecond)
+}
+
+// TestBackoffAttempt checks that a healthy connection resets reconnect
+// backoff to 0, while dial failures and short connections keep backing off.
+func TestBackoffAttempt(t *testing.T) {
+	is := is.New(t)
+	now := time.Now()
+	is.Eq(backoffAttempt(5, time.Time{}, now), 5)
+	is.Eq(backoffAttempt(5, now.Add(-stableConn+time.Second), now), 5)
+	is.Eq(backoffAttempt(5, now.Add(-stableConn), now), 0)
 }

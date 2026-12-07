@@ -55,6 +55,10 @@ const minToken = 32
 // writeWait is how long a write to the tunnel can take. Tests change it.
 var writeWait = 5 * time.Second
 
+// pongWait is how long the tunnel can stay silent before the read
+// deadline expires. Tests change it.
+var pongWait = tun.PongWait
+
 // tunnel is one tunnel connection. Its writeLock channel puts writes in
 // sequence while letting waiting callers stop on context cancel or
 // deadline. It is not server.mu, so a slow write does not stop other
@@ -216,10 +220,10 @@ func (s *server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 
 	logf(user, "tunnel connected, tun %q", r.Header.Get(tun.RevisionHeader))
 
-	// Keepalive: reset read deadlines on pong
-	conn.SetReadDeadline(time.Now().Add(tun.PongWait))
+	// Keepalive: extend read deadline on pong and on each received frame.
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(tun.PongWait))
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
 
@@ -257,6 +261,7 @@ func (s *server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
 
 		var resp tun.Response
 		if err := json.Unmarshal(msg, &resp, tun.WireOptions); err != nil {

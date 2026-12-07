@@ -676,3 +676,40 @@ func TestHandleRequestSlowReader(t *testing.T) {
 	}
 	is.Eq(len(s.sem), 0)
 }
+
+// TestHandleTunnelReadDeadlineExtendsOnData checks that incoming frames
+// from the client extend tund's read deadline past pongWait, while a
+// silent client still times out.
+func TestHandleTunnelReadDeadlineExtendsOnData(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { pongWait = d }(pongWait)
+	pongWait = 200 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	// Send frames every 75ms for 375ms (> pongWait) without pongs.
+	for i := range 5 {
+		out, _ := json.Marshal(tun.Response{ID: strconv.Itoa(i), Status: http.StatusOK}, tun.WireOptions)
+		is.NoErr(peer.WriteMessage(websocket.TextMessage, out))
+		time.Sleep(75 * time.Millisecond)
+	}
+	s.mu.RLock()
+	stillUp := s.conn != nil
+	s.mu.RUnlock()
+	is.True(stillUp)
+
+	// Go silent and confirm tund drops the connection after pongWait.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.RLock()
+		c := s.conn
+		s.mu.RUnlock()
+		if c == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("tund kept silent tunnel open past pongWait")
+}
