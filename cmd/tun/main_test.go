@@ -657,3 +657,49 @@ func TestConnectMaxInFlight(t *testing.T) {
 		t.Fatal("connect did not exit after interrupt")
 	}
 }
+
+// TestCheckServer checks that tun accepts wss:// for any host, allows
+// ws:// only for loopback hosts, and rejects other schemes.
+func TestCheckServer(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantErr bool
+	}{
+		{"wss remote", "wss://your-service.onrender.com/tunnel", false},
+		{"wss localhost", "wss://localhost:8080/tunnel", false},
+		{"ws localhost", "ws://localhost:8080/tunnel", false},
+		{"ws localhost upper", "ws://LOCALHOST:8080/tunnel", false},
+		{"ws ipv4 loopback", "ws://127.0.0.1:8080/tunnel", false},
+		{"ws ipv4 loopback range", "ws://127.2.3.4:8080/tunnel", false},
+		{"ws ipv6 loopback", "ws://[::1]:8080/tunnel", false},
+		{"ws remote host", "ws://your-service.onrender.com/tunnel", true},
+		{"ws remote ip", "ws://10.0.0.1:8080/tunnel", true},
+		{"ws unspecified", "ws://0.0.0.0:8080/tunnel", true},
+		{"ws missing host", "ws:///tunnel", true},
+		{"http scheme", "http://localhost:8080/tunnel", true},
+		{"https scheme", "https://your-service.onrender.com/tunnel", true},
+		{"invalid url", "not a url", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			is := is.New(t)
+			err := checkServer(tt.raw)
+			if tt.wantErr {
+				is.HasErr(err)
+			} else {
+				is.NoErr(err)
+			}
+		})
+	}
+}
+
+// TestConnectRejectsRemoteWS checks that connect fails before dialing
+// when TUN_SERVER uses ws:// with a non-loopback host.
+func TestConnectRejectsRemoteWS(t *testing.T) {
+	is := is.New(t)
+	err := connect("ws://example.com/tunnel", "http://127.0.0.1:1", "secret", nil, nil, make(chan os.Signal))
+	is.HasErr(err)
+	is.True(strings.Contains(err.Error(), "wss://"))
+}

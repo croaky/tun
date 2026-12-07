@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -60,8 +61,8 @@ func main() {
 	if server == "" || local == "" || allow == "" || token == "" {
 		log.Fatal("set TUN_SERVER, TUN_LOCAL, TUN_ALLOW, and TUN_TOKEN in environment or .env")
 	}
-	if _, err := url.ParseRequestURI(server); err != nil {
-		log.Fatalf("invalid TUN_SERVER: %v", err)
+	if err := checkServer(server); err != nil {
+		log.Fatal(err)
 	}
 
 	rules, err := parseRules(strings.Fields(allow))
@@ -125,6 +126,10 @@ func run(server, local, token string, rules []rule, headers map[string]bool) {
 }
 
 func connect(server, local, token string, rules []rule, headers map[string]bool, interrupt chan os.Signal) error {
+	if err := checkServer(server); err != nil {
+		return err
+	}
+
 	user := getUser()
 
 	h := http.Header{}
@@ -361,6 +366,40 @@ func (c *client) send(resp tun.Response) {
 		log.Printf("write error: %v", err)
 		_ = c.conn.Close()
 	}
+}
+
+// checkServer validates TUN_SERVER before tun dials it. It allows
+// wss:// for any host, and ws:// only for loopback hosts (localhost,
+// 127.0.0.0/8, and ::1), so TUN_TOKEN never travels in plaintext to a
+// remote host.
+func checkServer(raw string) error {
+	u, err := url.ParseRequestURI(raw)
+	if err != nil {
+		return fmt.Errorf("invalid TUN_SERVER: %w", err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("invalid TUN_SERVER: missing host")
+	}
+	switch u.Scheme {
+	case "wss":
+		return nil
+	case "ws":
+		if isLoopbackHost(host) {
+			return nil
+		}
+		return fmt.Errorf("TUN_SERVER must use wss:// for remote host %q (ws:// is allowed only for loopback)", host)
+	default:
+		return fmt.Errorf("TUN_SERVER scheme must be wss or ws, got %q", u.Scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 func parseRules(args []string) ([]rule, error) {
