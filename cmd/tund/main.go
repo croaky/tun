@@ -76,8 +76,9 @@ func newTunnel(conn *websocket.Conn) *tunnel {
 }
 
 // write sends msg to the tunnel peer. It stops waiting for the write
-// lock when ctx ends, and fails when the peer does not take msg within
-// writeWait or the ctx deadline.
+// lock when ctx ends. Before it writes, it checks that ctx has at least
+// writeWait left so a tight request deadline never shortens the shared
+// tunnel write deadline and drops the tunnel.
 func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	select {
 	case t.writeLock <- struct{}{}:
@@ -88,11 +89,10 @@ func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(writeWait)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
+	if d, ok := ctx.Deadline(); ok && time.Until(d) < writeWait {
+		return context.DeadlineExceeded
 	}
-	_ = t.conn.SetWriteDeadline(deadline)
+	_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
 	return t.conn.WriteMessage(websocket.TextMessage, msg)
 }
 
@@ -314,9 +314,6 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithDeadline(r.Context(), start.Add(responseTimeout))
-	defer cancel()
-
 	// Read request body, up to tun.MaxBody. A Content-Length above the
 	// limit gets the 413 before tund reads the body.
 	r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
@@ -335,6 +332,11 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to read body", http.StatusBadRequest)
 		return
 	}
+
+	// Start the response deadline after the body read so slow body
+	// delivery does not reduce the tunnel write and response budget.
+	ctx, cancel := context.WithTimeout(r.Context(), responseTimeout)
+	defer cancel()
 
 	// Send request to tunnel client
 	reqID := newID()

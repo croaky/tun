@@ -713,3 +713,107 @@ func TestHandleTunnelReadDeadlineExtendsOnData(t *testing.T) {
 	}
 	t.Fatal("tund kept silent tunnel open past pongWait")
 }
+
+// TestHandleRequestTightDeadlineDoesNotDropTunnel checks that a request
+// with less than writeWait left on its deadline gets 504 before any
+// byte is written to the tunnel, leaving the tunnel up for other callers.
+func TestHandleRequestTightDeadlineDoesNotDropTunnel(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	writeWait = 200 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	tn := waitConn(t, s, nil, time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	r := httptest.NewRequest(http.MethodPost, "/slack/events", bytes.NewReader(make([]byte, tun.MaxBody))).WithContext(ctx)
+	rw := httptest.NewRecorder()
+	s.handleRequest(rw, r)
+
+	is.Eq(rw.Code, http.StatusGatewayTimeout)
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	is.Eq(len(s.pending), 0)
+	s.mu.RUnlock()
+
+	// The peer got no partial frame, and a normal request still works.
+	go func() {
+		_, msg, err := peer.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req tun.Request
+		if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+			return
+		}
+		out, _ := json.Marshal(tun.Response{
+			ID:     req.ID,
+			Status: http.StatusOK,
+			Body:   []byte("ok"),
+		}, tun.WireOptions)
+		_ = peer.WriteMessage(websocket.TextMessage, out)
+	}()
+
+	okRW := post(s, []byte(`{"ok":true}`))
+	is.Eq(okRW.Code, http.StatusOK)
+	is.Eq(okRW.Body.String(), "ok")
+}
+
+type slowReader struct {
+	delay time.Duration
+	r     io.Reader
+	done  bool
+}
+
+func (sr *slowReader) Read(p []byte) (int, error) {
+	if !sr.done {
+		time.Sleep(sr.delay)
+		sr.done = true
+	}
+	return sr.r.Read(p)
+}
+
+// TestHandleRequestSlowBodyGetsFullResponseTimeout checks that time
+// spent reading a slow request body does not reduce the tunnel write
+// and response deadline.
+func TestHandleRequestSlowBodyGetsFullResponseTimeout(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
+	writeWait = 100 * time.Millisecond
+	responseTimeout = 300 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	tn := waitConn(t, s, nil, time.Second)
+
+	go func() {
+		_, msg, err := peer.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req tun.Request
+		if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+			return
+		}
+		out, _ := json.Marshal(tun.Response{
+			ID:     req.ID,
+			Status: http.StatusOK,
+			Body:   []byte("ok"),
+		}, tun.WireOptions)
+		_ = peer.WriteMessage(websocket.TextMessage, out)
+	}()
+
+	sr := &slowReader{delay: 250 * time.Millisecond, r: strings.NewReader(`{"slow":true}`)}
+	r := httptest.NewRequest(http.MethodPost, "/slack/events", sr)
+	rw := httptest.NewRecorder()
+	s.handleRequest(rw, r)
+
+	is.Eq(rw.Code, http.StatusOK)
+	is.Eq(rw.Body.String(), "ok")
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	s.mu.RUnlock()
+}
