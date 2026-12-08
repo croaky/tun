@@ -11,6 +11,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -27,6 +28,14 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+// readHeaderTimeout is how long tund waits for a public caller's
+// request headers.
+const readHeaderTimeout = 10 * time.Second
+
+// bodyReadTimeout is how long tund waits for a public caller to send
+// its request body. Tests change it.
+var bodyReadTimeout = 5 * time.Second
+
 // responseTimeout is how long a public request can wait for the tunnel
 // write and response combined. Tests change it.
 var responseTimeout = 30 * time.Second
@@ -35,9 +44,8 @@ var responseTimeout = 30 * time.Second
 // a response body. Tests change it.
 var responseWriteWait = 10 * time.Second
 
-// maxInFlight is the most public requests tund buffers and forwards at
-// once. Requests beyond this cap get 503 before tund reads their body.
-// Tests change it.
+// maxInFlight is the most public requests tund forwards at once.
+// Requests beyond this cap get 503. Tests change it.
 var maxInFlight = 16
 
 // preallocBody is the largest Content-Length for which tund allocates
@@ -108,15 +116,70 @@ func logf(user, format string, args ...any) {
 	}
 }
 
+var errBodyBudget = errors.New("body memory budget exceeded")
+
+// byteBudget caps the total request body bytes held across all active
+// handlers, including bodies still being read.
+type byteBudget struct {
+	mu   sync.Mutex
+	used int64
+	max  int64
+}
+
+func (b *byteBudget) take(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+n > b.max {
+		return false
+	}
+	b.used += n
+	return true
+}
+
+func (b *byteBudget) release(n int64) {
+	if n <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	b.mu.Unlock()
+}
+
+type budgetReader struct {
+	r      io.Reader
+	budget *byteBudget
+	held   int64
+}
+
+func (br *budgetReader) Read(p []byte) (int, error) {
+	n, err := br.r.Read(p)
+	if n > 0 {
+		if !br.budget.take(int64(n)) {
+			return 0, errBodyBudget
+		}
+		br.held += int64(n)
+	}
+	return n, err
+}
+
+func (br *budgetReader) release() {
+	br.budget.release(br.held)
+	br.held = 0
+}
+
 type server struct {
 	// token is the SHA-256 digest of TUN_TOKEN. tund keeps only the
 	// digest, so each check compares two values of the same length.
-	token   [sha256.Size]byte
-	mu      sync.RWMutex
-	conn    *tunnel
-	user    string
-	pending map[string]chan tun.Response
-	sem     chan struct{}
+	token      [sha256.Size]byte
+	mu         sync.RWMutex
+	conn       *tunnel
+	user       string
+	pending    map[string]chan tun.Response
+	sem        chan struct{}
+	bodyBudget byteBudget
 }
 
 func main() {
@@ -135,9 +198,10 @@ func main() {
 	}
 
 	s := &server{
-		token:   sha256.Sum256([]byte(token)),
-		pending: make(map[string]chan tun.Response),
-		sem:     make(chan struct{}, maxInFlight),
+		token:      sha256.Sum256([]byte(token)),
+		pending:    make(map[string]chan tun.Response),
+		sem:        make(chan struct{}, maxInFlight),
+		bodyBudget: byteBudget{max: int64(maxInFlight) * tun.MaxBody},
 	}
 
 	// /health shows the revision, so the operator can see which build
@@ -152,14 +216,16 @@ func main() {
 	mux.HandleFunc("/", s.handleRequest)
 
 	// The timeouts stop a slow client from holding a request open.
-	// WriteTimeout leaves room for responseTimeout plus responseWriteWait.
-	// gorilla/websocket clears these deadlines on /tunnel when it upgrades.
+	// ReadTimeout leaves room for readHeaderTimeout plus bodyReadTimeout.
+	// WriteTimeout leaves room for bodyReadTimeout, responseTimeout, and
+	// responseWriteWait. gorilla/websocket clears these deadlines on
+	// /tunnel when it upgrades.
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       responseTimeout,
-		WriteTimeout:      responseTimeout + responseWriteWait,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readHeaderTimeout + bodyReadTimeout,
+		WriteTimeout:      bodyReadTimeout + responseTimeout + responseWriteWait,
 	}
 	log.Printf("tund %s listening on %s", rev, addr)
 	log.Fatal(srv.ListenAndServe())
@@ -305,6 +371,49 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Refuse early without reading the body when all forwarding slots
+	// are already occupied.
+	if len(s.sem) == cap(s.sem) {
+		log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "too many requests", http.StatusServiceUnavailable)
+		return
+	}
+
+	// Read request body, up to tun.MaxBody, bounded by bodyReadTimeout
+	// and the shared byte budget. A Content-Length above the limit gets
+	// 413 before tund reads the body.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
+	r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
+	br := &budgetReader{r: r.Body, budget: &s.bodyBudget}
+	defer br.release()
+	var body []byte
+	err := error(&http.MaxBytesError{Limit: tun.MaxBody})
+	if r.ContentLength <= tun.MaxBody {
+		body, err = tun.ReadBody(br, r.ContentLength, preallocBody)
+	}
+	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
+		log.Printf("%d %s %s %.2fms", http.StatusRequestEntityTooLarge, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if errors.Is(err, errBodyBudget) {
+		log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "too many requests", http.StatusServiceUnavailable)
+		return
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		log.Printf("%d %s %s %.2fms", http.StatusRequestTimeout, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "request body timeout", http.StatusRequestTimeout)
+		return
+	}
+	if err != nil {
+		log.Printf("%d %s %s %.2fms", http.StatusBadRequest, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+
+	// Acquire a forwarding slot only after the body arrives so stalled
+	// callers cannot occupy shared tunnel capacity.
 	select {
 	case s.sem <- struct{}{}:
 		defer func() { <-s.sem }()
@@ -314,22 +423,12 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read request body, up to tun.MaxBody. A Content-Length above the
-	// limit gets the 413 before tund reads the body.
-	r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
-	var body []byte
-	err := error(&http.MaxBytesError{Limit: tun.MaxBody})
-	if r.ContentLength <= tun.MaxBody {
-		body, err = tun.ReadBody(r.Body, r.ContentLength, preallocBody)
-	}
-	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
-		log.Printf("%d %s %s %.2fms", http.StatusRequestEntityTooLarge, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
-		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-	if err != nil {
-		log.Printf("%d %s %s %.2fms", http.StatusBadRequest, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
-		http.Error(w, "failed to read body", http.StatusBadRequest)
+	s.mu.RLock()
+	conn = s.conn
+	s.mu.RUnlock()
+	if conn == nil {
+		log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "no tunnel connected", http.StatusServiceUnavailable)
 		return
 	}
 

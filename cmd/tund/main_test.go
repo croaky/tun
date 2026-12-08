@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -167,9 +169,10 @@ func dialPeer(t *testing.T, url string) *websocket.Conn {
 
 func newServer() *server {
 	return &server{
-		token:   sha256.Sum256([]byte(testToken)),
-		pending: make(map[string]chan tun.Response),
-		sem:     make(chan struct{}, maxInFlight),
+		token:      sha256.Sum256([]byte(testToken)),
+		pending:    make(map[string]chan tun.Response),
+		sem:        make(chan struct{}, maxInFlight),
+		bodyBudget: byteBudget{max: int64(maxInFlight) * tun.MaxBody},
 	}
 }
 
@@ -816,4 +819,151 @@ func TestHandleRequestSlowBodyGetsFullResponseTimeout(t *testing.T) {
 	s.mu.RLock()
 	is.True(s.conn == tn)
 	s.mu.RUnlock()
+}
+
+// TestHandleRequestStalledBodiesDoNotLockOut checks that maxInFlight
+// stalled or trickling uploads do not occupy forwarding slots, so
+// concurrent complete requests succeed instead of getting 503.
+func TestHandleRequestStalledBodiesDoNotLockOut(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { bodyReadTimeout = d }(bodyReadTimeout)
+	bodyReadTimeout = 300 * time.Millisecond
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	go func() {
+		for {
+			_, msg, err := peer.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req tun.Request
+			if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+				return
+			}
+			out, _ := json.Marshal(tun.Response{
+				ID:     req.ID,
+				Status: http.StatusOK,
+				Body:   []byte("ok"),
+			}, tun.WireOptions)
+			if err := peer.WriteMessage(websocket.TextMessage, out); err != nil {
+				return
+			}
+		}
+	}()
+
+	pub := httptest.NewServer(http.HandlerFunc(s.handleRequest))
+	t.Cleanup(pub.Close)
+	addr := strings.TrimPrefix(pub.URL, "http://")
+
+	// Open maxInFlight connections that send headers and then stall or
+	// trickle a single byte.
+	stalled := make([]net.Conn, 0, maxInFlight)
+	for i := range maxInFlight {
+		c, err := net.Dial("tcp", addr)
+		is.NoErr(err)
+		t.Cleanup(func() { _ = c.Close() })
+		_, err = c.Write([]byte("POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n"))
+		is.NoErr(err)
+		if i%2 == 0 {
+			_, err = c.Write([]byte("x"))
+			is.NoErr(err)
+		}
+		stalled = append(stalled, c)
+	}
+
+	// Give the stalled handlers time to enter tun.ReadBody.
+	time.Sleep(50 * time.Millisecond)
+
+	// Concurrent complete requests must all succeed while the stalled
+	// uploads are open.
+	var wg sync.WaitGroup
+	codes := make(chan int, 4)
+	for range 4 {
+		wg.Go(func() {
+			resp, err := http.Post(pub.URL+"/slack/events", "application/json", strings.NewReader(`{"ok":true}`))
+			if err != nil {
+				codes <- 0
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			codes <- resp.StatusCode
+		})
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		is.Eq(code, http.StatusOK)
+	}
+
+	// Stalled uploads time out with 408 within bodyReadTimeout.
+	for _, c := range stalled {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		is.NoErr(err)
+		_ = resp.Body.Close()
+		_ = c.Close()
+		is.Eq(resp.StatusCode, http.StatusRequestTimeout)
+	}
+	pub.Close()
+
+	is.Eq(len(s.sem), 0)
+	s.bodyBudget.mu.Lock()
+	used := s.bodyBudget.used
+	s.bodyBudget.mu.Unlock()
+	is.Eq(used, int64(0))
+}
+
+// TestHandleRequestBodyBudgetCap checks that total buffered request
+// body bytes stay bounded even when forwarding slots are still free.
+func TestHandleRequestBodyBudgetCap(t *testing.T) {
+	is := is.New(t)
+	s := newServer()
+	s.bodyBudget.max = 1024
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	// Hold 1024 bytes in an in-flight request while leaving s.sem open.
+	got := make(chan tun.Request, 1)
+	go func() {
+		_, msg, err := peer.ReadMessage()
+		if err != nil {
+			return
+		}
+		var req tun.Request
+		if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+			return
+		}
+		got <- req
+	}()
+
+	first := make(chan int, 1)
+	go func() {
+		first <- post(s, bytes.Repeat([]byte("a"), 1024)).Code
+	}()
+
+	var req tun.Request
+	select {
+	case req = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("peer did not receive first request")
+	}
+
+	// A second request that exceeds the remaining byte budget gets 503.
+	rw := post(s, []byte("b"))
+	is.Eq(rw.Code, http.StatusServiceUnavailable)
+	is.True(strings.Contains(rw.Body.String(), "too many requests"))
+
+	// Finish the first request and verify the budget returns to zero.
+	out, _ := json.Marshal(tun.Response{ID: req.ID, Status: http.StatusOK, Body: []byte("ok")}, tun.WireOptions)
+	is.NoErr(peer.WriteMessage(websocket.TextMessage, out))
+	is.Eq(<-first, http.StatusOK)
+
+	s.bodyBudget.mu.Lock()
+	used := s.bodyBudget.used
+	s.bodyBudget.mu.Unlock()
+	is.Eq(used, int64(0))
 }
