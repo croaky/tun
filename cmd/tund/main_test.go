@@ -967,3 +967,179 @@ func TestHandleRequestBodyBudgetCap(t *testing.T) {
 	s.bodyBudget.mu.Unlock()
 	is.Eq(used, int64(0))
 }
+
+// TestHandleRequestSlowProgressingPeerKeepsTunnel checks that a large
+// request written to a peer that reads slower than frame-size/writeWait
+// completes without dropping the shared tunnel.
+func TestHandleRequestSlowProgressingPeerKeepsTunnel(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
+	writeWait = 100 * time.Millisecond
+	responseTimeout = 3 * time.Second
+
+	s := newServer()
+	h := http.Header{}
+	h.Set("Authorization", "Bearer "+testToken)
+	peer, _, err := websocket.DefaultDialer.Dial(startTunnelServer(t, s), h)
+	is.NoErr(err)
+	t.Cleanup(func() { _ = peer.Close() })
+	tn := waitConn(t, s, nil, time.Second)
+
+	go func() {
+		_, r, err := peer.NextReader()
+		if err != nil {
+			return
+		}
+		var raw bytes.Buffer
+		buf := make([]byte, 32<<10)
+		var sinceSleep int
+		for {
+			n, err := r.Read(buf)
+			if n > 0 {
+				raw.Write(buf[:n])
+				sinceSleep += n
+				if sinceSleep >= 64<<10 {
+					time.Sleep(15 * time.Millisecond)
+					sinceSleep = 0
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return
+			}
+		}
+		var req tun.Request
+		if err := json.Unmarshal(raw.Bytes(), &req, tun.WireOptions); err != nil {
+			return
+		}
+		out, _ := json.Marshal(tun.Response{
+			ID:     req.ID,
+			Status: http.StatusOK,
+			Body:   []byte("ok"),
+		}, tun.WireOptions)
+		_ = peer.WriteMessage(websocket.TextMessage, out)
+	}()
+
+	rw := post(s, bytes.Repeat([]byte("a"), tun.MaxBody))
+	is.Eq(rw.Code, http.StatusOK)
+	is.Eq(rw.Body.String(), "ok")
+
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	s.mu.RUnlock()
+}
+
+// TestHandleRequestBodylessPastBodyReadTimeoutKeepAlive checks that a
+// bodyless request taking longer than bodyReadTimeout gets its real
+// response and does not poison the keep-alive connection for later
+// requests.
+func TestHandleRequestBodylessPastBodyReadTimeoutKeepAlive(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { bodyReadTimeout = d }(bodyReadTimeout)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
+	bodyReadTimeout = 100 * time.Millisecond
+	writeWait = 500 * time.Millisecond
+	responseTimeout = 2 * time.Second
+
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	go func() {
+		for range 2 {
+			_, msg, err := peer.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req tun.Request
+			if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+				return
+			}
+			body := []byte("next-ok")
+			if req.Path == "/slow" {
+				time.Sleep(250 * time.Millisecond)
+				body = []byte("slow-ok")
+			}
+			out, _ := json.Marshal(tun.Response{
+				ID:     req.ID,
+				Status: http.StatusOK,
+				Body:   body,
+			}, tun.WireOptions)
+			if err := peer.WriteMessage(websocket.TextMessage, out); err != nil {
+				return
+			}
+		}
+	}()
+
+	pub := httptest.NewServer(http.HandlerFunc(s.handleRequest))
+	t.Cleanup(pub.Close)
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			MaxIdleConnsPerHost: 1,
+			MaxConnsPerHost:     1,
+		},
+	}
+
+	resp1, err := client.Get(pub.URL + "/slow")
+	is.NoErr(err)
+	b1, err := io.ReadAll(resp1.Body)
+	is.NoErr(err)
+	_ = resp1.Body.Close()
+	is.Eq(resp1.StatusCode, http.StatusOK)
+	is.Eq(string(b1), "slow-ok")
+
+	resp2, err := client.Post(pub.URL+"/next", "text/plain", strings.NewReader("hi"))
+	is.NoErr(err)
+	b2, err := io.ReadAll(resp2.Body)
+	is.NoErr(err)
+	_ = resp2.Body.Close()
+	is.Eq(resp2.StatusCode, http.StatusOK)
+	is.Eq(string(b2), "next-ok")
+}
+
+// TestHandleRequestCanceledWritesNon2xx checks that a canceled request
+// context writes an explicit error status instead of an implicit 200.
+func TestHandleRequestCanceledWritesNon2xx(t *testing.T) {
+	is := is.New(t)
+	s := newServer()
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	// Peer reads the request but never responds.
+	got := make(chan struct{}, 1)
+	go func() {
+		_, _, err := peer.ReadMessage()
+		if err == nil {
+			got <- struct{}{}
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest(http.MethodGet, "/cancel", nil).WithContext(ctx)
+	rw := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.handleRequest(rw, r)
+	}()
+
+	select {
+	case <-got:
+	case <-time.After(time.Second):
+		t.Fatal("peer did not receive request")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("canceled request did not return")
+	}
+	is.Eq(rw.Code, http.StatusServiceUnavailable)
+}

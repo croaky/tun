@@ -60,8 +60,13 @@ const preallocBody = 64 << 10
 // gives 64 characters.
 const minToken = 32
 
-// writeWait is how long a write to the tunnel can take. Tests change it.
+// writeWait is how long one chunk of a tunnel write can stall before
+// tund drops the tunnel. Tests change it.
 var writeWait = 5 * time.Second
+
+// writeChunk is the most bytes tunnel.write sends before it renews the
+// write deadline. A slow but progressing peer stays connected.
+const writeChunk = 4 << 10
 
 // pongWait is how long the tunnel can stay silent before the read
 // deadline expires. Tests change it.
@@ -83,10 +88,12 @@ func newTunnel(conn *websocket.Conn) *tunnel {
 	}
 }
 
-// write sends msg to the tunnel peer. It stops waiting for the write
-// lock when ctx ends. Before it writes, it checks that ctx has at least
-// writeWait left so a tight request deadline never shortens the shared
-// tunnel write deadline and drops the tunnel.
+// write sends msg to the tunnel peer in chunks, renewing the write
+// deadline on each chunk so a slow but progressing peer stays
+// connected. It stops waiting for the write lock when ctx ends. Before
+// it writes, it checks that ctx has at least writeWait left so a tight
+// request deadline never shortens the shared tunnel write deadline and
+// drops the tunnel.
 func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	select {
 	case t.writeLock <- struct{}{}:
@@ -100,8 +107,29 @@ func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	if d, ok := ctx.Deadline(); ok && time.Until(d) < writeWait {
 		return context.DeadlineExceeded
 	}
-	_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
-	return t.conn.WriteMessage(websocket.TextMessage, msg)
+	_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+	w, err := t.conn.NextWriter(websocket.TextMessage)
+	if err != nil {
+		return err
+	}
+	for len(msg) > 0 {
+		n := min(len(msg), writeChunk)
+		_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+		if _, err := w.Write(msg[:n]); err != nil {
+			return err
+		}
+		msg = msg[n:]
+	}
+	_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+	return w.Close()
+}
+
+func chunkDeadline(ctx context.Context) time.Time {
+	dl := time.Now().Add(writeWait)
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+		return d
+	}
+	return dl
 }
 
 func ms(d time.Duration) float64 {
@@ -381,15 +409,24 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Read request body, up to tun.MaxBody, bounded by bodyReadTimeout
 	// and the shared byte budget. A Content-Length above the limit gets
-	// 413 before tund reads the body.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(bodyReadTimeout))
-	r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
-	br := &budgetReader{r: r.Body, budget: &s.bodyBudget}
-	defer br.release()
+	// 413 before tund reads the body. Only arm the read deadline when
+	// there is a body to read, and clear it right after so it does not
+	// fire on net/http's background read or poison keep-alive.
 	var body []byte
-	err := error(&http.MaxBytesError{Limit: tun.MaxBody})
-	if r.ContentLength <= tun.MaxBody {
-		body, err = tun.ReadBody(br, r.ContentLength, preallocBody)
+	var err error
+	if r.ContentLength != 0 {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
+		r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
+		br := &budgetReader{r: r.Body, budget: &s.bodyBudget}
+		defer br.release()
+		err = &http.MaxBytesError{Limit: tun.MaxBody}
+		if r.ContentLength <= tun.MaxBody {
+			body, err = tun.ReadBody(br, r.ContentLength, preallocBody)
+		}
+		if err == nil {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
 	}
 	if tooBig := (*http.MaxBytesError)(nil); errors.As(err, &tooBig) {
 		log.Printf("%d %s %s %.2fms", http.StatusRequestEntityTooLarge, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
@@ -470,6 +507,7 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		if errors.Is(err, context.Canceled) {
 			log.Printf("canceled %s %s %.2fms", r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+			http.Error(w, "request canceled", http.StatusServiceUnavailable)
 			return
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -505,6 +543,7 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("canceled %s %s %.2fms", r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+		http.Error(w, "request canceled", http.StatusServiceUnavailable)
 	}
 }
 
