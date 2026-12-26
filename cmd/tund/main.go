@@ -48,6 +48,11 @@ var responseWriteWait = 10 * time.Second
 // Requests beyond this cap get 503. Tests change it.
 var maxInFlight = 16
 
+// smallResponse is the largest response that draws from
+// server.smallBudget, so stalled large responses cannot use the memory
+// that small responses need.
+const smallResponse = 64 << 10
+
 // minToken is the fewest characters tund accepts in TUN_TOKEN. The
 // token is the only credential, and nothing limits online guesses, so
 // only its length keeps a guess from working. `openssl rand -hex 32`
@@ -132,8 +137,7 @@ func logf(user, format string, args ...any) {
 
 var errBodyBudget = errors.New("body memory budget exceeded")
 
-// byteBudget caps the total request body bytes held across all active
-// handlers, including bodies still being read.
+// byteBudget caps the total bytes that active handlers hold.
 type byteBudget struct {
 	mu   sync.Mutex
 	used int64
@@ -194,6 +198,21 @@ type server struct {
 	pending    map[string]chan tun.Response
 	sem        chan struct{}
 	bodyBudget byteBudget
+	// largeBudget and smallBudget cap the response bytes that wait
+	// for public callers to read them.
+	largeBudget byteBudget
+	smallBudget byteBudget
+}
+
+func newServer(token string) *server {
+	return &server{
+		token:       sha256.Sum256([]byte(token)),
+		pending:     make(map[string]chan tun.Response),
+		sem:         make(chan struct{}, maxInFlight),
+		bodyBudget:  byteBudget{max: int64(maxInFlight) * tun.MaxBody},
+		largeBudget: byteBudget{max: int64(maxInFlight) * tun.MaxBody},
+		smallBudget: byteBudget{max: int64(maxInFlight) * 4 * smallResponse},
+	}
 }
 
 func main() {
@@ -211,12 +230,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	s := &server{
-		token:      sha256.Sum256([]byte(token)),
-		pending:    make(map[string]chan tun.Response),
-		sem:        make(chan struct{}, maxInFlight),
-		bodyBudget: byteBudget{max: int64(maxInFlight) * tun.MaxBody},
-	}
+	s := newServer(token)
 
 	// /health shows the revision, so the operator can see which build
 	// Render serves.
@@ -400,11 +414,12 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// fire on net/http's background read or poison keep-alive.
 	var body []byte
 	var err error
+	var br *budgetReader
 	if r.ContentLength != 0 {
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 		r.Body = http.MaxBytesReader(w, r.Body, tun.MaxBody)
-		br := &budgetReader{r: r.Body, budget: &s.bodyBudget}
+		br = &budgetReader{r: r.Body, budget: &s.bodyBudget}
 		defer br.release()
 		err = &http.MaxBytesError{Limit: tun.MaxBody}
 		if r.ContentLength <= tun.MaxBody {
@@ -441,12 +456,21 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// callers cannot occupy shared tunnel capacity.
 	select {
 	case s.sem <- struct{}{}:
-		defer func() { <-s.sem }()
 	default:
 		log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
 		http.Error(w, "too many requests", http.StatusServiceUnavailable)
 		return
 	}
+	// The slot and the request body bytes belong to the tunnel
+	// exchange. Release them before the response write, because the
+	// caller controls how long that write takes.
+	release := sync.OnceFunc(func() {
+		<-s.sem
+		if br != nil {
+			br.release()
+		}
+	})
+	defer release()
 
 	s.mu.RLock()
 	conn = s.conn
@@ -512,6 +536,18 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 	// Wait for response with timeout
 	select {
 	case resp := <-respChan:
+		release()
+		size := responseSize(resp)
+		budget := &s.largeBudget
+		if size <= smallResponse {
+			budget = &s.smallBudget
+		}
+		if !budget.take(size) {
+			log.Printf("%d %s %s %.2fms", http.StatusServiceUnavailable, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
+			http.Error(w, "too many requests", http.StatusServiceUnavailable)
+			return
+		}
+		defer budget.release(size)
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(responseWriteWait))
 		for k, vals := range resp.Headers {
 			for _, v := range vals {
@@ -522,6 +558,7 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(resp.Body)
 		log.Printf("%d %s %s %.2fms", resp.Status, r.Method, r.URL.RequestURI(), ms(time.Since(start)))
 	case <-ctx.Done():
+		release()
 		s.mu.Lock()
 		delete(s.pending, reqID)
 		s.mu.Unlock()
@@ -533,6 +570,17 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		log.Printf("canceled %s %s %.2fms", r.Method, r.URL.RequestURI(), ms(time.Since(start)))
 		http.Error(w, "request canceled", http.StatusServiceUnavailable)
 	}
+}
+
+// responseSize is the number of body and header bytes that resp holds.
+func responseSize(resp tun.Response) int64 {
+	n := len(resp.Body)
+	for k, vals := range resp.Headers {
+		for _, v := range vals {
+			n += len(k) + len(v)
+		}
+	}
+	return int64(n)
 }
 
 // drop closes t after a failed write. The close stops each other write

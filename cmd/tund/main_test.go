@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json/v2"
 	"io"
 	"log"
@@ -69,7 +68,7 @@ func TestHandleTunnelAuthUnauthorized(t *testing.T) {
 				r.Header.Set("Authorization", auth)
 			}
 			rw := httptest.NewRecorder()
-			newServer().handleTunnel(rw, r)
+			newServer(testToken).handleTunnel(rw, r)
 
 			is.Eq(rw.Code, http.StatusUnauthorized)
 			is.True(strings.Contains(logs.String(), "401 GET /tunnel unauthorized"))
@@ -88,7 +87,7 @@ func TestHandleTunnelAuthorized(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			is := is.New(t)
-			s := newServer()
+			s := newServer(testToken)
 			h := http.Header{}
 			h.Set("Authorization", auth)
 			conn, _, err := websocket.DefaultDialer.Dial(startTunnelServer(t, s), h)
@@ -120,7 +119,7 @@ func TestNewID(t *testing.T) {
 func TestHandleRequest_NoTunnel(t *testing.T) {
 	is := is.New(t)
 
-	s := newServer() // conn is nil - no tunnel connected
+	s := newServer(testToken) // conn is nil - no tunnel connected
 
 	r := httptest.NewRequest(http.MethodPost, "/slack/events", strings.NewReader(`{}`))
 	rw := httptest.NewRecorder()
@@ -167,15 +166,6 @@ func dialPeer(t *testing.T, url string) *websocket.Conn {
 	return conn
 }
 
-func newServer() *server {
-	return &server{
-		token:      sha256.Sum256([]byte(testToken)),
-		pending:    make(map[string]chan tun.Response),
-		sem:        make(chan struct{}, maxInFlight),
-		bodyBudget: byteBudget{max: int64(maxInFlight) * tun.MaxBody},
-	}
-}
-
 // waitConn waits until the active tunnel is not old.
 func waitConn(t *testing.T, s *server, old *tunnel, within time.Duration) *tunnel {
 	t.Helper()
@@ -202,7 +192,7 @@ func post(s *server, body []byte) *httptest.ResponseRecorder {
 
 func TestHandleRequestBodyTooLarge(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -218,7 +208,7 @@ func TestHandleRequestBodyTooLarge(t *testing.T) {
 // with no Content-Length, which tund knows only as it reads.
 func TestHandleRequestBodyTooLargeNoLength(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -238,7 +228,7 @@ func TestHandleRequestStalledPeer(t *testing.T) {
 	defer func(d time.Duration) { writeWait = d }(writeWait)
 	writeWait = 2 * time.Second
 
-	s := newServer()
+	s := newServer(testToken)
 	url := startTunnelServer(t, s)
 	dialPeer(t, url) // never reads
 	old := waitConn(t, s, nil, time.Second)
@@ -291,7 +281,7 @@ func TestHandleRequestWriteDeadline(t *testing.T) {
 	defer func(d time.Duration) { writeWait = d }(writeWait)
 	writeWait = 200 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	dialPeer(t, startTunnelServer(t, s)) // never reads
 	waitConn(t, s, nil, time.Second)
 
@@ -355,7 +345,7 @@ func BenchmarkHandleRequest(b *testing.B) {
 	quietLog(b)
 	for _, size := range []int{1 << 10, 64 << 10, tun.MaxBody} {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
-			s := newServer()
+			s := newServer(testToken)
 			ts := httptest.NewServer(http.HandlerFunc(s.handleTunnel))
 			b.Cleanup(ts.Close)
 			echoPeer(b, "ws"+strings.TrimPrefix(ts.URL, "http"))
@@ -393,7 +383,7 @@ func BenchmarkHandleRequest(b *testing.B) {
 // above tun.MaxBody.
 func BenchmarkHandleRequestTooLarge(b *testing.B) {
 	quietLog(b)
-	s := newServer()
+	s := newServer(testToken)
 	s.conn = &tunnel{} // the 413 returns before a write
 	body := make([]byte, tun.MaxBody+1)
 	b.SetBytes(int64(len(body)))
@@ -411,7 +401,7 @@ func BenchmarkHandleRequestTooLarge(b *testing.B) {
 // peer sends a null body, as a v1 client does for an empty body.
 func TestHandleRequestInvalidUTF8(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -447,7 +437,7 @@ func TestHandleRequestInvalidUTF8(t *testing.T) {
 }
 
 func TestHandleTunnelReadLimit(t *testing.T) {
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -480,7 +470,7 @@ func TestHandleRequestMaxInFlight(t *testing.T) {
 	defer func(n int) { maxInFlight = n }(maxInFlight)
 	maxInFlight = 2
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -544,7 +534,7 @@ func TestHandleRequestMaxInFlight(t *testing.T) {
 // to the tunnel and does not drop the tunnel.
 func TestHandleRequestCanceledWhileQueued(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	tn := waitConn(t, s, nil, time.Second)
 
@@ -601,7 +591,7 @@ func TestHandleRequestTimeoutWhileQueued(t *testing.T) {
 	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
 	responseTimeout = 150 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	tn := waitConn(t, s, nil, time.Second)
 
@@ -628,7 +618,7 @@ func TestHandleRequestSlowReader(t *testing.T) {
 	defer func(d time.Duration) { responseWriteWait = d }(responseWriteWait)
 	responseWriteWait = 200 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -688,7 +678,7 @@ func TestHandleTunnelReadDeadlineExtendsOnData(t *testing.T) {
 	defer func(d time.Duration) { pongWait = d }(pongWait)
 	pongWait = 200 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -725,7 +715,7 @@ func TestHandleRequestTightDeadlineDoesNotDropTunnel(t *testing.T) {
 	defer func(d time.Duration) { writeWait = d }(writeWait)
 	writeWait = 200 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	tn := waitConn(t, s, nil, time.Second)
 
@@ -788,7 +778,7 @@ func TestHandleRequestSlowBodyGetsFullResponseTimeout(t *testing.T) {
 	writeWait = 100 * time.Millisecond
 	responseTimeout = 300 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	tn := waitConn(t, s, nil, time.Second)
 
@@ -829,7 +819,7 @@ func TestHandleRequestStalledBodiesDoNotLockOut(t *testing.T) {
 	defer func(d time.Duration) { bodyReadTimeout = d }(bodyReadTimeout)
 	bodyReadTimeout = 300 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -921,7 +911,7 @@ func TestHandleRequestStalledBodiesDoNotLockOut(t *testing.T) {
 // body bytes stay bounded even when forwarding slots are still free.
 func TestHandleRequestBodyBudgetCap(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	s.bodyBudget.max = 1024
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
@@ -978,7 +968,7 @@ func TestHandleRequestSlowProgressingPeerKeepsTunnel(t *testing.T) {
 	writeWait = 100 * time.Millisecond
 	responseTimeout = 3 * time.Second
 
-	s := newServer()
+	s := newServer(testToken)
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+testToken)
 	peer, _, err := websocket.DefaultDialer.Dial(startTunnelServer(t, s), h)
@@ -1059,7 +1049,7 @@ func TestHandleRequestDeadlineMidFrameKeepsTunnel(t *testing.T) {
 	writeWait = 200 * time.Millisecond
 	responseTimeout = 500 * time.Millisecond
 
-	s := newServer()
+	s := newServer(testToken)
 	ts := httptest.NewUnstartedServer(http.HandlerFunc(s.handleTunnel))
 	ts.Listener = pacedListener{ts.Listener}
 	ts.Start()
@@ -1109,7 +1099,7 @@ func TestHandleRequestBodylessPastBodyReadTimeoutKeepAlive(t *testing.T) {
 	writeWait = 500 * time.Millisecond
 	responseTimeout = 2 * time.Second
 
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -1170,7 +1160,7 @@ func TestHandleRequestBodylessPastBodyReadTimeoutKeepAlive(t *testing.T) {
 // context writes an explicit error status instead of an implicit 200.
 func TestHandleRequestCanceledWritesNon2xx(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	peer := dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -1222,7 +1212,7 @@ func (r *sizeReader) Read(p []byte) (int, error) {
 // sets and the byte budget does not count.
 func TestHandleRequestContentLengthDoesNotReserveMemory(t *testing.T) {
 	is := is.New(t)
-	s := newServer()
+	s := newServer(testToken)
 	dialPeer(t, startTunnelServer(t, s))
 	waitConn(t, s, nil, time.Second)
 
@@ -1234,4 +1224,92 @@ func TestHandleRequestContentLengthDoesNotReserveMemory(t *testing.T) {
 
 	is.Eq(rw.Code, http.StatusRequestTimeout)
 	is.True(body.size <= 4<<10)
+}
+
+// TestHandleRequestStalledReadersFreeSlots checks that callers that
+// never read large responses do not hold forwarding slots or request
+// body bytes, and that the response bytes they hold have a limit.
+func TestHandleRequestStalledReadersFreeSlots(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { responseWriteWait = d }(responseWriteWait)
+	defer func(n int) { maxInFlight = n }(maxInFlight)
+	responseWriteWait = time.Second
+	maxInFlight = 2
+
+	s := newServer(testToken)
+	peer := dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	bigBody := bytes.Repeat([]byte("x"), tun.MaxBody)
+	go func() {
+		for {
+			_, msg, err := peer.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req tun.Request
+			if err := json.Unmarshal(msg, &req, tun.WireOptions); err != nil {
+				return
+			}
+			resp := tun.Response{ID: req.ID, Status: http.StatusOK}
+			if req.Path == "/big" {
+				resp.Body = bigBody
+			}
+			out, _ := json.Marshal(resp, tun.WireOptions)
+			_ = peer.WriteMessage(websocket.TextMessage, out)
+		}
+	}()
+
+	var handlers sync.WaitGroup
+	pub := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/big" {
+			defer handlers.Done()
+		}
+		s.handleRequest(w, r)
+	}))
+	pub.Config.ConnState = func(c net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			_ = c.(*net.TCPConn).SetWriteBuffer(4096)
+		}
+	}
+	pub.Start()
+	t.Cleanup(pub.Close)
+
+	held := func(b *byteBudget) int64 {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.used
+	}
+
+	// Each caller sends a body and never reads the response.
+	for range 2 * maxInFlight {
+		raw, err := net.Dial("tcp", strings.TrimPrefix(pub.URL, "http://"))
+		is.NoErr(err)
+		t.Cleanup(func() { _ = raw.Close() })
+		_ = raw.(*net.TCPConn).SetReadBuffer(4096)
+		handlers.Add(1)
+		_, err = raw.Write([]byte("POST /big HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx"))
+		is.NoErr(err)
+
+		// Wait until tund is done with the tunnel for this caller.
+		deadline := time.Now().Add(2 * time.Second)
+		for len(s.sem) != 0 || held(&s.bodyBudget) != 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("stalled reader holds a slot or request body bytes")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+		is.True(held(&s.largeBudget) <= s.largeBudget.max)
+	}
+	is.True(held(&s.largeBudget) > 0)
+
+	res, err := http.Get(pub.URL + "/small")
+	is.NoErr(err)
+	is.NoErr(res.Body.Close())
+	is.Eq(res.StatusCode, http.StatusOK)
+
+	handlers.Wait()
+	is.Eq(held(&s.largeBudget), int64(0))
+	is.Eq(held(&s.smallBudget), int64(0))
 }
