@@ -1207,3 +1207,31 @@ func TestHandleRequestCanceledWritesNon2xx(t *testing.T) {
 	}
 	is.Eq(rw.Code, http.StatusServiceUnavailable)
 }
+
+// sizeReader records the size of the first read buffer, then fails as a
+// caller that sends no body does.
+type sizeReader struct{ size int }
+
+func (r *sizeReader) Read(p []byte) (int, error) {
+	r.size = len(p)
+	return 0, os.ErrDeadlineExceeded
+}
+
+// TestHandleRequestContentLengthDoesNotReserveMemory checks that tund
+// does not size the body buffer from Content-Length, which the caller
+// sets and the byte budget does not count.
+func TestHandleRequestContentLengthDoesNotReserveMemory(t *testing.T) {
+	is := is.New(t)
+	s := newServer()
+	dialPeer(t, startTunnelServer(t, s))
+	waitConn(t, s, nil, time.Second)
+
+	body := &sizeReader{}
+	r := httptest.NewRequest(http.MethodPost, "/slack/events", body)
+	r.ContentLength = 64 << 10
+	rw := httptest.NewRecorder()
+	s.handleRequest(rw, r)
+
+	is.Eq(rw.Code, http.StatusRequestTimeout)
+	is.True(body.size <= 4<<10)
+}

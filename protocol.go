@@ -57,9 +57,9 @@ type Response struct {
 // size is the body length that the sender gave, or -1 when the sender
 // gave none. io.ReadAll starts at 512 bytes and grows many times for a
 // large body. When size is known and at most prealloc, ReadBody
-// allocates the buffer once. Otherwise it uses io.ReadAll, so a false
-// size does not make it hold memory for data that the sender did not
-// send.
+// allocates size bytes before the first read, on the word of the
+// sender. For a sender that you do not trust, use io.ReadAll.
+// Otherwise ReadBody uses io.ReadAll.
 func ReadBody(r io.Reader, size int64, prealloc int) ([]byte, error) {
 	if size < 0 || size > int64(prealloc) {
 		return io.ReadAll(r)

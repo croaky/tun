@@ -48,12 +48,6 @@ var responseWriteWait = 10 * time.Second
 // Requests beyond this cap get 503. Tests change it.
 var maxInFlight = 16
 
-// preallocBody is the largest Content-Length for which tund allocates
-// the whole body buffer before the body arrives. The caller sets
-// Content-Length, so tund does not trust a larger one. A Slack event is
-// smaller.
-const preallocBody = 64 << 10
-
 // minToken is the fewest characters tund accepts in TUN_TOKEN. The
 // token is the only credential, and nothing limits online guesses, so
 // only its length keeps a guess from working. `openssl rand -hex 32`
@@ -414,7 +408,9 @@ func (s *server) handleRequest(w http.ResponseWriter, r *http.Request) {
 		defer br.release()
 		err = &http.MaxBytesError{Limit: tun.MaxBody}
 		if r.ContentLength <= tun.MaxBody {
-			body, err = tun.ReadBody(br, r.ContentLength, preallocBody)
+			// The caller sets Content-Length, so tund does not size the
+			// buffer from it. io.ReadAll grows with the bytes that arrive.
+			body, err = io.ReadAll(br)
 		}
 		if err == nil {
 			_ = rc.SetReadDeadline(time.Time{})
