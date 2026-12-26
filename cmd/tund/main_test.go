@@ -187,7 +187,7 @@ func waitConn(t *testing.T, s *server, old *tunnel, within time.Duration) *tunne
 		if c != nil && c != old {
 			return c
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("no new tunnel within %s", within)
 	return nil
@@ -461,7 +461,7 @@ func TestHandleTunnelReadLimit(t *testing.T) {
 		if c == nil {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("the server kept the tunnel open")
 }
@@ -712,7 +712,7 @@ func TestHandleTunnelReadDeadlineExtendsOnData(t *testing.T) {
 		if c == nil {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("tund kept silent tunnel open past pongWait")
 }
@@ -1030,6 +1030,70 @@ func TestHandleRequestSlowProgressingPeerKeepsTunnel(t *testing.T) {
 	s.mu.RLock()
 	is.True(s.conn == tn)
 	s.mu.RUnlock()
+}
+
+// pacedListener accepts connections that wait before each write, as a
+// slow link does. Socket buffers differ between systems, so the delay
+// does not depend on them.
+type pacedListener struct{ net.Listener }
+
+func (l pacedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	return pacedConn{c}, err
+}
+
+type pacedConn struct{ net.Conn }
+
+func (c pacedConn) Write(p []byte) (int, error) {
+	time.Sleep(2 * time.Millisecond)
+	return c.Conn.Write(p)
+}
+
+// TestHandleRequestDeadlineMidFrameKeepsTunnel checks that a request
+// whose deadline ends during its frame gets 504 and does not drop the
+// tunnel.
+func TestHandleRequestDeadlineMidFrameKeepsTunnel(t *testing.T) {
+	is := is.New(t)
+	defer func(d time.Duration) { writeWait = d }(writeWait)
+	defer func(d time.Duration) { responseTimeout = d }(responseTimeout)
+	writeWait = 200 * time.Millisecond
+	responseTimeout = 500 * time.Millisecond
+
+	s := newServer()
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(s.handleTunnel))
+	ts.Listener = pacedListener{ts.Listener}
+	ts.Start()
+	t.Cleanup(ts.Close)
+	peer := dialPeer(t, "ws"+strings.TrimPrefix(ts.URL, "http"))
+	tn := waitConn(t, s, nil, time.Second)
+
+	frames := make(chan error, 2)
+	go func() {
+		for range 2 {
+			var req tun.Request
+			_, raw, err := peer.ReadMessage()
+			if err == nil {
+				err = json.Unmarshal(raw, &req, tun.WireOptions)
+			}
+			frames <- err
+			if err != nil {
+				return
+			}
+			out, _ := json.Marshal(tun.Response{ID: req.ID, Status: http.StatusOK}, tun.WireOptions)
+			_ = peer.WriteMessage(websocket.TextMessage, out)
+		}
+	}()
+
+	// The frame is more than 300 chunks, so it takes longer than
+	// responseTimeout.
+	is.Eq(post(s, make([]byte, tun.MaxBody)).Code, http.StatusGatewayTimeout)
+	is.NoErr(<-frames)
+	s.mu.RLock()
+	is.True(s.conn == tn)
+	s.mu.RUnlock()
+
+	is.Eq(post(s, []byte(`{"ok":true}`)).Code, http.StatusOK)
+	is.NoErr(<-frames)
 }
 
 // TestHandleRequestBodylessPastBodyReadTimeoutKeepAlive checks that a

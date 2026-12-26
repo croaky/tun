@@ -88,12 +88,12 @@ func newTunnel(conn *websocket.Conn) *tunnel {
 	}
 }
 
-// write sends msg to the tunnel peer in chunks, renewing the write
-// deadline on each chunk so a slow but progressing peer stays
-// connected. It stops waiting for the write lock when ctx ends. Before
-// it writes, it checks that ctx has at least writeWait left so a tight
-// request deadline never shortens the shared tunnel write deadline and
-// drops the tunnel.
+// write sends msg to the tunnel peer in chunks. It renews the write
+// deadline on each chunk, so a slow peer that makes progress stays
+// connected. It stops waiting for the write lock when ctx ends. It
+// does not start a frame when ctx has less than writeWait left. After
+// a frame starts, ctx does not change the write deadline, because a
+// failed write drops the tunnel that all callers share.
 func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	select {
 	case t.writeLock <- struct{}{}:
@@ -107,29 +107,21 @@ func (t *tunnel) write(ctx context.Context, msg []byte) error {
 	if d, ok := ctx.Deadline(); ok && time.Until(d) < writeWait {
 		return context.DeadlineExceeded
 	}
-	_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+	_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
 	w, err := t.conn.NextWriter(websocket.TextMessage)
 	if err != nil {
 		return err
 	}
 	for len(msg) > 0 {
 		n := min(len(msg), writeChunk)
-		_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+		_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
 		if _, err := w.Write(msg[:n]); err != nil {
 			return err
 		}
 		msg = msg[n:]
 	}
-	_ = t.conn.SetWriteDeadline(chunkDeadline(ctx))
+	_ = t.conn.SetWriteDeadline(time.Now().Add(writeWait))
 	return w.Close()
-}
-
-func chunkDeadline(ctx context.Context) time.Time {
-	dl := time.Now().Add(writeWait)
-	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
-		return d
-	}
-	return dl
 }
 
 func ms(d time.Duration) float64 {
