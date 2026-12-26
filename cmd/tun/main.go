@@ -17,9 +17,12 @@ import (
 	"os/exec"
 	"os/signal"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
@@ -49,8 +52,37 @@ func (c *client) logf(format string, args ...any) {
 	}
 }
 
+// escapeWriter writes each log line with its control characters and
+// invalid UTF-8 bytes as escape text. Log lines hold values from
+// internet callers and the tunnel server, which must not send commands
+// to the terminal. The log package gives one line to each Write.
+type escapeWriter struct{ w io.Writer }
+
+func (e escapeWriter) Write(p []byte) (int, error) {
+	line := bytes.TrimSuffix(p, []byte("\n"))
+	var out []byte
+	for len(line) > 0 {
+		r, size := utf8.DecodeRune(line)
+		switch {
+		case r == utf8.RuneError && size == 1:
+			out = fmt.Appendf(out, `\x%02x`, line[0])
+		case unicode.IsPrint(r):
+			out = append(out, line[:size]...)
+		default:
+			q := strconv.QuoteRune(r)
+			out = append(out, q[1:len(q)-1]...)
+		}
+		line = line[size:]
+	}
+	if _, err := e.w.Write(append(out, '\n')); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
 func main() {
 	log.SetFlags(0)
+	log.SetOutput(escapeWriter{os.Stderr})
 	tun.Load(".env")
 
 	server := strings.TrimSpace(os.Getenv("TUN_SERVER"))

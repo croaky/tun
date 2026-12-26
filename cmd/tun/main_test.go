@@ -911,3 +911,23 @@ func TestBackoffAttempt(t *testing.T) {
 	is.Eq(backoffAttempt(5, now.Add(-stableConn+time.Second), now), 5)
 	is.Eq(backoffAttempt(5, now.Add(-stableConn), now), 0)
 }
+
+// TestEscapeWriter checks that a log line with a value from the tunnel
+// holds no control character except the final newline.
+func TestEscapeWriter(t *testing.T) {
+	is := is.New(t)
+	var buf bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	defer log.SetFlags(log.Flags())
+	log.SetOutput(escapeWriter{&buf})
+	log.SetFlags(0)
+
+	c := &client{}
+	c.forward(tun.Request{Method: "G\x1b[2J", Path: "/a\r\nb\x7f\u009b\xff"})
+	is.Eq(buf.String(), `G\x1b[2J /a\r\nb\x7f\u009b\xff`+"\n"+
+		`blocked: G\x1b[2J /a\r\nb\x7f\u009b\xff`+"\n")
+
+	buf.Reset()
+	log.Printf(`POST /slack/events?q="é" \ ok`)
+	is.Eq(buf.String(), `POST /slack/events?q="é" \ ok`+"\n")
+}
