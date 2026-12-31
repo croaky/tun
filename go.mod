@@ -3,7 +3,7 @@ module github.com/croaky/tun
 go 1.27.5
 
 require (
-	github.com/croaky/is v0.2.2
+	github.com/croaky/is v0.3.0
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 )
 

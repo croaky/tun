@@ -1,5 +1,5 @@
-github.com/croaky/is v0.2.2 h1:vwVzc/mgoyt2ns7IoO8AvBv40d+hHMN0e/vJMBHcr5o=
-github.com/croaky/is v0.2.2/go.mod h1:4lfbXjYXhoL48bgdJ8hcTNU21x3G0cKYGSDUQRce/d4=
+github.com/croaky/is v0.3.0 h1:gcSO156J9mynvOh1PcP2tohKUHkUSpMblx1Bk6gfrhk=
+github.com/croaky/is v0.3.0/go.mod h1:4lfbXjYXhoL48bgdJ8hcTNU21x3G0cKYGSDUQRce/d4=
 github.com/google/go-cmdtest v0.4.1-0.20220921163831-55ab3332a786 h1:rcv+Ippz6RAtvaGgKxc+8FQIpxHgsF+HBzPyYL2cyVU=
 github.com/google/go-cmdtest v0.4.1-0.20220921163831-55ab3332a786/go.mod h1:apVn/GCasLZUVpAJ6oWAuyP7Ne7CEsQbTnc0plM3m+o=
 github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
